@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Painel do cliente — Veltrix Express</title>
+<link rel="icon" type="image/svg+xml" href="img/favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="app-header">
+  <div class="container">
+    <a class="brand" href="index.html" style="font-size:20px;"><img src="img/logo-mark.svg" width="26" height="26" alt=""> Veltrix Express <span class="role-badge">Cliente</span></a>
+    <div><span id="userName" style="margin-right:16px; color:#C9D3DC; font-size:14px;"></span><button class="btn btn-outline btn-sm" id="logoutBtn">Sair</button></div>
+  </div>
+</header>
+
+<main class="app-main">
+  <div class="container app-grid">
+
+    <div>
+      <div class="panel" style="margin-bottom:20px;">
+        <h2>Nova solicitação de entrega</h2>
+        <form id="deliveryForm">
+          <div class="field">
+            <label for="origin">Origem</label>
+            <input type="text" id="origin" placeholder="Ex: Av. Julius Nyerere, 100, Maputo" required>
+          </div>
+          <div class="field">
+            <label for="destination">Destino</label>
+            <input type="text" id="destination" placeholder="Ex: Av. 24 de Julho, 45, Maputo" required>
+          </div>
+          <div class="field">
+            <label for="description">Detalhes (opcional)</label>
+            <textarea id="description" rows="2" placeholder="Ex: pacote frágil, entregar à tarde"></textarea>
+          </div>
+          <button class="btn btn-amber btn-block" type="submit">Calcular preço e solicitar</button>
+          <div class="form-msg" id="formMsg"></div>
+        </form>
+      </div>
+
+      <div class="panel">
+        <h2>Minhas solicitações</h2>
+        <div class="delivery-list" id="deliveryList">
+          <div class="empty-state">Carregando...</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 id="trackTitle">Detalhes da entrega</h2>
+      <div id="detailEmpty" class="empty-state">Selecione uma entrega ao lado para ver preço, pagamento e rastreamento.</div>
+
+      <div id="detailBody" style="display:none;">
+        <div id="priceBox" style="margin-bottom:18px; font-family: var(--mono); font-size: 14px; color: var(--text-soft);"></div>
+
+        <div id="paymentBox" style="margin-bottom: 22px;"></div>
+
+        <div id="mapWrap" style="display:none;">
+          <div id="map"></div>
+        </div>
+        <div id="mapEmpty" class="empty-state" style="display:none;">O rastreamento aparece aqui assim que o entregador iniciar a rota.</div>
+      </div>
+    </div>
+
+  </div>
+</main>
+
+<script src="https://unpkg.com/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="js/config.js"></script>
+<script src="js/realtime.js"></script>
+<script src="js/api.js"></script>
+<script>
+const user = Session.requireRole('cliente');
+document.getElementById('userName').textContent = user ? user.name : '';
+document.getElementById('logoutBtn').onclick = () => { Session.clear(); window.location.href = 'login.html'; };
+
+let deliveries = [];
+let selectedId = null;
+let map, marker;
+let locationChannel = null;
+let deliveryChannel = null;
+
+function money(amount, currency) {
+  if (amount === null || amount === undefined) return '—';
+  return `${Number(amount).toFixed(2)} ${currency || ''}`.trim();
+}
+
+function renderList() {
+  const list = document.getElementById('deliveryList');
+  if (!deliveries.length) {
+    list.innerHTML = '<div class="empty-state">Você ainda não solicitou nenhuma entrega.</div>';
+    return;
+  }
+  list.innerHTML = deliveries.map(d => `
+    <div class="delivery-item ${d.id === selectedId ? 'active' : ''}" data-id="${d.id}">
+      <div class="route">${d.origin_address} → ${d.destination_address}</div>
+      <div class="meta">
+        <span>${d.driver ? 'Entregador: ' + d.driver.name : 'Aguardando atribuição'} · ${money(d.price_amount, d.price_currency)}</span>
+        <span class="badge badge-${d.status}">${statusLabel(d.status)}</span>
+      </div>
+    </div>
+  `).join('');
+  [...list.querySelectorAll('.delivery-item')].forEach(el => {
+    el.addEventListener('click', () => selectDelivery(el.dataset.id));
+  });
+}
+
+async function selectDelivery(id) {
+  if (locationChannel) { unsubscribe(locationChannel); locationChannel = null; }
+  selectedId = id;
+  renderList();
+
+  const d = deliveries.find(x => x.id === id);
+  document.getElementById('trackTitle').textContent = `${d.origin_address} → ${d.destination_address}`;
+  document.getElementById('detailEmpty').style.display = 'none';
+  document.getElementById('detailBody').style.display = 'block';
+
+  document.getElementById('priceBox').innerHTML =
+    `Distância: <b>${d.distance_km ?? '—'} km</b> &nbsp;·&nbsp; Preço: <b>${money(d.price_amount, d.price_currency)}</b> &nbsp;·&nbsp; Pagamento: <span class="badge badge-${d.payment_status === 'pago' ? 'entregue' : 'pendente'}">${d.payment_status}</span>`;
+
+  renderPaymentBox(d);
+
+  const showMap = ['atribuida', 'em_rota', 'entregue'].includes(d.status);
+  document.getElementById('mapWrap').style.display = showMap ? 'block' : 'none';
+  document.getElementById('mapEmpty').style.display = showMap ? 'none' : 'block';
+
+  if (showMap) {
+    if (!map) {
+      map = L.map('map').setView([-25.97, 32.57], 5);
+      L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+    }
+    setTimeout(() => map.invalidateSize(), 50);
+    locationChannel = subscribeToDeliveryLocation(id, (loc) => placeMarker(loc.lat, loc.lng));
+  }
+}
+
+function placeMarker(lat, lng) {
+  if (!marker) marker = L.marker([lat, lng]).addTo(map);
+  else marker.setLatLng([lat, lng]);
+  map.setView([lat, lng], 14);
+}
+
+function renderPaymentBox(d) {
+  const box = document.getElementById('paymentBox');
+  if (d.payment_status === 'pago') {
+    box.innerHTML = `<div class="form-msg ok" style="display:block;">Pagamento confirmado. ✅</div>`;
+    return;
+  }
+  box.innerHTML = `
+    <button class="btn btn-teal" id="payBtn">Pagar com Orange Money</button>
+    <p style="font-size:13px; margin: 14px 0 8px;">Ou envie o comprovante de um pagamento manual:</p>
+    <form id="proofForm" style="display:flex; gap:8px; align-items:center;">
+      <input type="file" id="proofFile" accept="image/*,.pdf" required style="flex:1;">
+      <button class="btn btn-outline btn-sm" style="color:var(--teal-deep); border-color:var(--line);" type="submit">Enviar</button>
+    </form>
+    <div class="form-msg" id="paymentMsg"></div>
+  `;
+  document.getElementById('payBtn').addEventListener('click', startOrangeMoneyPayment);
+  document.getElementById('proofForm').addEventListener('submit', uploadProof);
+}
+
+async function startOrangeMoneyPayment() {
+  const msg = document.getElementById('paymentMsg');
+  msg.className = 'form-msg';
+  try {
+    const data = await api(`/payments/${selectedId}/orange-money/start`, { method: 'POST' });
+    if (data.payment_url) {
+      window.location.href = data.payment_url; // redireciona para o checkout da Orange Money
+    } else {
+      msg.textContent = 'Pagamento iniciado, aguardando confirmação.';
+      msg.className = 'form-msg ok';
+    }
+  } catch (err) {
+    msg.textContent = err.message;
+    msg.className = 'form-msg error';
+  }
+}
+
+async function uploadProof(e) {
+  e.preventDefault();
+  const msg = document.getElementById('paymentMsg');
+  msg.className = 'form-msg';
+  const file = document.getElementById('proofFile').files[0];
+  if (!file) return;
+  const formData = new FormData();
+  formData.append('proof', file);
+  try {
+    const res = await fetch(`/api/payments/${selectedId}/proof`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${Session.token}` },
+      body: formData,
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Erro ao enviar comprovante.');
+    msg.textContent = 'Comprovante enviado! Aguarde a confirmação do administrador.';
+    msg.className = 'form-msg ok';
+  } catch (err) {
+    msg.textContent = err.message;
+    msg.className = 'form-msg error';
+  }
+}
+
+async function loadDeliveries() {
+  try {
+    deliveries = await api('/deliveries/mine');
+    renderList();
+  } catch (err) {
+    document.getElementById('deliveryList').innerHTML = `<div class="empty-state">${err.message}</div>`;
+  }
+}
+
+document.getElementById('deliveryForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = document.getElementById('formMsg');
+  msg.className = 'form-msg';
+  const payload = {
+    origin: document.getElementById('origin').value.trim(),
+    destination: document.getElementById('destination').value.trim(),
+    description: document.getElementById('description').value.trim(),
+  };
+  try {
+    const delivery = await api('/deliveries', { method: 'POST', body: JSON.stringify(payload) });
+    msg.textContent = `Solicitação enviada! Preço estimado: ${money(delivery.price_amount, delivery.price_currency)} (${delivery.distance_km} km).`;
+    msg.className = 'form-msg ok';
+    e.target.reset();
+    await loadDeliveries();
+  } catch (err) {
+    msg.textContent = err.message;
+    msg.className = 'form-msg error';
+  }
+});
+
+// Atualiza a lista automaticamente quando uma entrega muda (atribuição, status, pagamento)
+deliveryChannel = subscribeToDeliveryChanges(() => loadDeliveries());
+
+loadDeliveries();
+</script>
+</body>
+</html>

@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Criar conta — Veltrix Express</title>
+<link rel="icon" type="image/svg+xml" href="img/favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container">
+    <a class="brand" href="index.html"><img src="img/logo-mark.svg" width="30" height="30" alt=""> Veltrix Express</a>
+    <nav class="nav"><a href="login.html">Entrar</a></nav>
+  </div>
+</header>
+
+<div class="auth-wrap">
+  <div class="auth-card">
+    <h1>Criar conta</h1>
+    <p style="margin-bottom: 22px;">Escolha o tipo de conta para começar.</p>
+    <form id="registerForm">
+      <div class="field">
+        <label for="role">Tipo de conta</label>
+        <select id="role">
+          <option value="cliente">Cliente — quero solicitar entregas</option>
+          <option value="entregador">Entregador — quero entregar</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="name">Nome completo</label>
+        <input type="text" id="name" required autocomplete="name">
+      </div>
+      <div class="field">
+        <label for="email">E-mail</label>
+        <input type="email" id="email" required autocomplete="email">
+      </div>
+      <div class="field">
+        <label for="phone">WhatsApp (com código do país, ex: +258841234567)</label>
+        <input type="tel" id="phone" placeholder="+258841234567" autocomplete="tel">
+      </div>
+      <div class="field">
+        <label for="password">Senha</label>
+        <input type="password" id="password" required minlength="6" autocomplete="new-password">
+      </div>
+      <button class="btn btn-amber btn-block" type="submit">Criar conta</button>
+      <div class="form-msg" id="msg"></div>
+    </form>
+    <div class="auth-switch">Já tem conta? <a href="login.html">Entrar</a></div>
+  </div>
+</div>
+
+<script src="js/api.js"></script>
+<script>
+document.getElementById('registerForm').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const msg = document.getElementById('msg');
+  msg.className = 'form-msg';
+  const payload = {
+    role: document.getElementById('role').value,
+    name: document.getElementById('name').value.trim(),
+    email: document.getElementById('email').value.trim(),
+    phone: document.getElementById('phone').value.trim(),
+    password: document.getElementById('password').value,
+  };
+  try {
+    const data = await api('/auth/register', { method: 'POST', body: JSON.stringify(payload) });
+    Session.save(data.token, data.user);
+    const dest = { cliente: 'cliente.html', entregador: 'entregador.html' }[data.user.role] || 'index.html';
+    window.location.href = dest;
+  } catch (err) {
+    msg.textContent = err.message;
+    msg.className = 'form-msg error';
+  }
+});
+</script>
+</body>
+</html>

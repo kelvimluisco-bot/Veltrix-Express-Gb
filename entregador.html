@@ -1,0 +1,160 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Painel do entregador — Veltrix Express</title>
+<link rel="icon" type="image/svg+xml" href="img/favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="app-header">
+  <div class="container">
+    <a class="brand" href="index.html" style="font-size:20px;"><img src="img/logo-mark.svg" width="26" height="26" alt=""> Veltrix Express <span class="role-badge">Entregador</span></a>
+    <div><span id="userName" style="margin-right:16px; color:#C9D3DC; font-size:14px;"></span><button class="btn btn-outline btn-sm" id="logoutBtn">Sair</button></div>
+  </div>
+</header>
+
+<main class="app-main">
+  <div class="container app-grid">
+
+    <div class="panel">
+      <h2>Minhas entregas atribuídas</h2>
+      <div class="delivery-list" id="deliveryList">
+        <div class="empty-state">Carregando...</div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <h2 id="detailTitle">Selecione uma entrega</h2>
+      <div id="detailEmpty" class="empty-state">Escolha uma entrega à esquerda para atualizar o status e compartilhar sua localização.</div>
+
+      <div id="detailBody" style="display:none;">
+        <div class="gps-status off" id="gpsStatus">GPS: desligado</div>
+
+        <div style="display:flex; gap:10px; margin-bottom:18px; flex-wrap:wrap;">
+          <button class="btn btn-teal" id="shareBtn">Compartilhar localização</button>
+          <button class="btn btn-outline" id="startRouteBtn" style="border-color: var(--line); color: var(--text);">Marcar "Em rota"</button>
+          <button class="btn btn-amber" id="deliveredBtn">Marcar "Entregue"</button>
+        </div>
+
+        <div id="map" style="margin-bottom: 8px;"></div>
+        <p style="font-size:13px;">Enquanto "Compartilhar localização" estiver ativo, sua posição é enviada automaticamente e aparece ao vivo para o cliente e o administrador.</p>
+      </div>
+    </div>
+
+  </div>
+</main>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="js/api.js"></script>
+<script>
+const user = Session.requireRole('entregador');
+document.getElementById('userName').textContent = user ? user.name : '';
+document.getElementById('logoutBtn').onclick = () => { Session.clear(); window.location.href = 'login.html'; };
+
+let deliveries = [];
+let selectedId = null;
+let map, marker;
+let watchId = null;
+
+function renderList() {
+  const list = document.getElementById('deliveryList');
+  if (!deliveries.length) {
+    list.innerHTML = '<div class="empty-state">Nenhuma entrega atribuída a você ainda.</div>';
+    return;
+  }
+  list.innerHTML = deliveries.map(d => `
+    <div class="delivery-item ${d.id === selectedId ? 'active' : ''}" data-id="${d.id}">
+      <div class="route">${d.origin_address} → ${d.destination_address}</div>
+      <div class="meta">
+        <span>${d.client ? d.client.name : ''}</span>
+        <span class="badge badge-${d.status}">${statusLabel(d.status)}</span>
+      </div>
+    </div>
+  `).join('');
+  [...list.querySelectorAll('.delivery-item')].forEach(el => {
+    el.addEventListener('click', () => selectDelivery(el.dataset.id));
+  });
+}
+
+function selectDelivery(id) {
+  stopSharing();
+  selectedId = id;
+  renderList();
+  const d = deliveries.find(x => x.id === id);
+  document.getElementById('detailTitle').textContent = `${d.origin_address} → ${d.destination_address}`;
+  document.getElementById('detailEmpty').style.display = 'none';
+  document.getElementById('detailBody').style.display = 'block';
+  if (!map) {
+    map = L.map('map').setView([-25.97, 32.57], 5);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+  }
+  setTimeout(() => map.invalidateSize(), 50);
+}
+
+function placeMarker(lat, lng) {
+  if (!marker) marker = L.marker([lat, lng]).addTo(map);
+  else marker.setLatLng([lat, lng]);
+  map.setView([lat, lng], 15);
+}
+
+function startSharing() {
+  if (!navigator.geolocation) { alert('Seu navegador não suporta geolocalização.'); return; }
+  document.getElementById('gpsStatus').textContent = 'GPS: ativando...';
+  document.getElementById('gpsStatus').className = 'gps-status';
+  watchId = navigator.geolocation.watchPosition(async (pos) => {
+    const { latitude, longitude } = pos.coords;
+    placeMarker(latitude, longitude);
+    document.getElementById('gpsStatus').textContent = `GPS: enviando localização (${latitude.toFixed(4)}, ${longitude.toFixed(4)})`;
+    try {
+      await api(`/deliveries/${selectedId}/location`, { method: 'POST', body: JSON.stringify({ lat: latitude, lng: longitude }) });
+    } catch (e) { /* ignora falhas pontuais de rede */ }
+  }, (err) => {
+    document.getElementById('gpsStatus').textContent = 'GPS: erro ao obter localização — ' + err.message;
+  }, { enableHighAccuracy: true, maximumAge: 5000 });
+  document.getElementById('shareBtn').textContent = 'Parar de compartilhar';
+}
+
+function stopSharing() {
+  if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+  const status = document.getElementById('gpsStatus');
+  if (status) { status.textContent = 'GPS: desligado'; status.className = 'gps-status off'; }
+  const btn = document.getElementById('shareBtn');
+  if (btn) btn.textContent = 'Compartilhar localização';
+}
+
+document.getElementById('shareBtn').addEventListener('click', () => { watchId === null ? startSharing() : stopSharing(); });
+document.getElementById('startRouteBtn').addEventListener('click', () => updateStatus('em_rota'));
+document.getElementById('deliveredBtn').addEventListener('click', () => updateStatus('entregue'));
+
+async function updateStatus(status) {
+  try {
+    await api(`/deliveries/${selectedId}/status`, { method: 'PATCH', body: JSON.stringify({ status }) });
+    const d = deliveries.find(x => x.id === selectedId);
+    if (d) d.status = status;
+    renderList();
+    if (status === 'entregue') stopSharing();
+  } catch (err) {
+    alert(err.message);
+  }
+}
+
+async function loadDeliveries() {
+  try {
+    deliveries = await api('/deliveries/assigned');
+    renderList();
+  } catch (err) {
+    document.getElementById('deliveryList').innerHTML = `<div class="empty-state">${err.message}</div>`;
+  }
+}
+
+loadDeliveries();
+setInterval(loadDeliveries, 15000);
+</script>
+</body>
+</html>

@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Painel administrativo — Veltrix Express</title>
+<link rel="icon" type="image/svg+xml" href="img/favicon.svg">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Barlow+Condensed:wght@600;700&family=Inter:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="app-header">
+  <div class="container">
+    <a class="brand" href="index.html" style="font-size:20px;"><img src="img/logo-mark.svg" width="26" height="26" alt=""> Veltrix Express <span class="role-badge">Admin</span></a>
+    <div><span id="userName" style="margin-right:16px; color:#C9D3DC; font-size:14px;"></span><button class="btn btn-outline btn-sm" id="logoutBtn">Sair</button></div>
+  </div>
+</header>
+
+<main class="app-main">
+  <div class="container">
+    <div class="panel">
+      <div class="tabs">
+        <div class="tab active" data-tab="deliveries">Entregas</div>
+        <div class="tab" data-tab="payments">Pagamentos</div>
+        <div class="tab" data-tab="users">Usuários</div>
+      </div>
+
+      <div id="tab-deliveries">
+        <table class="data-table">
+          <thead><tr><th>Cliente</th><th>Rota</th><th>Preço</th><th>Entregador</th><th>Status</th><th>Criada em</th><th>Ação</th></tr></thead>
+          <tbody id="deliveriesBody"><tr><td colspan="7">Carregando...</td></tr></tbody>
+        </table>
+      </div>
+
+      <div id="tab-payments" style="display:none;">
+        <table class="data-table">
+          <thead><tr><th>Entrega</th><th>Valor</th><th>Status</th><th>Comprovante</th><th>Ação</th></tr></thead>
+          <tbody id="paymentsBody"><tr><td colspan="5">Carregando...</td></tr></tbody>
+        </table>
+      </div>
+
+      <div id="tab-users" style="display:none;">
+        <table class="data-table">
+          <thead><tr><th>Nome</th><th>E-mail</th><th>Telefone</th><th>Papel</th><th>Criado em</th></tr></thead>
+          <tbody id="usersBody"><tr><td colspan="5">Carregando...</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+</main>
+
+<script src="https://unpkg.com/@supabase/supabase-js@2/dist/umd/supabase.js"></script>
+<script src="js/config.js"></script>
+<script src="js/realtime.js"></script>
+<script src="js/api.js"></script>
+<script>
+const user = Session.requireRole('admin');
+document.getElementById('userName').textContent = user ? user.name : '';
+document.getElementById('logoutBtn').onclick = () => { Session.clear(); window.location.href = 'login.html'; };
+
+let deliveries = [];
+let users = [];
+let payments = [];
+
+[...document.querySelectorAll('.tab')].forEach(tab => {
+  tab.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    tab.classList.add('active');
+    document.getElementById('tab-deliveries').style.display = tab.dataset.tab === 'deliveries' ? 'block' : 'none';
+    document.getElementById('tab-payments').style.display = tab.dataset.tab === 'payments' ? 'block' : 'none';
+    document.getElementById('tab-users').style.display = tab.dataset.tab === 'users' ? 'block' : 'none';
+  });
+});
+
+function money(amount, currency) {
+  if (amount === null || amount === undefined) return '—';
+  return `${Number(amount).toFixed(2)} ${currency || ''}`.trim();
+}
+
+function driverOptions(selectedDriverId) {
+  const drivers = users.filter(u => u.role === 'entregador');
+  const opts = drivers.map(d => `<option value="${d.id}" ${d.id === selectedDriverId ? 'selected' : ''}>${d.name}</option>`).join('');
+  return `<option value="">— selecionar —</option>${opts}`;
+}
+
+function renderDeliveries() {
+  const body = document.getElementById('deliveriesBody');
+  if (!deliveries.length) { body.innerHTML = '<tr><td colspan="7">Nenhuma entrega solicitada ainda.</td></tr>'; return; }
+  body.innerHTML = deliveries.map(d => `
+    <tr>
+      <td>${d.client ? d.client.name : '—'}</td>
+      <td>${d.origin_address} → ${d.destination_address}</td>
+      <td>${money(d.price_amount, d.price_currency)}<br><span style="color:var(--text-soft); font-size:12px;">${d.distance_km ?? '—'} km</span></td>
+      <td>${d.driver ? d.driver.name : '—'}</td>
+      <td><span class="badge badge-${d.status}">${statusLabel(d.status)}</span></td>
+      <td>${fmtDate(d.created_at)}</td>
+      <td>
+        <div class="select-inline">
+          <select data-id="${d.id}" class="assignSelect" ${['cancelada','entregue'].includes(d.status) ? 'disabled' : ''}>
+            ${driverOptions(d.driver_id)}
+          </select>
+          <button class="btn btn-teal btn-sm assignBtn" data-id="${d.id}" ${['cancelada','entregue'].includes(d.status) ? 'disabled' : ''}>Atribuir</button>
+          ${!['cancelada','entregue'].includes(d.status) ? `<button class="btn btn-danger btn-sm cancelBtn" data-id="${d.id}">Cancelar</button>` : ''}
+        </div>
+      </td>
+    </tr>
+  `).join('');
+
+  document.querySelectorAll('.assignBtn').forEach(btn => btn.addEventListener('click', async () => {
+    const id = btn.dataset.id;
+    const driverId = document.querySelector(`.assignSelect[data-id="${id}"]`).value;
+    if (!driverId) { alert('Selecione um entregador.'); return; }
+    try { await api(`/admin/deliveries/${id}/assign`, { method: 'PATCH', body: JSON.stringify({ driverId }) }); await loadDeliveries(); }
+    catch (err) { alert(err.message); }
+  }));
+  document.querySelectorAll('.cancelBtn').forEach(btn => btn.addEventListener('click', async () => {
+    if (!confirm('Cancelar esta entrega?')) return;
+    try { await api(`/admin/deliveries/${btn.dataset.id}/cancel`, { method: 'PATCH' }); await loadDeliveries(); }
+    catch (err) { alert(err.message); }
+  }));
+}
+
+function renderPayments() {
+  const body = document.getElementById('paymentsBody');
+  if (!payments.length) { body.innerHTML = '<tr><td colspan="5">Nenhum pagamento registrado ainda.</td></tr>'; return; }
+  body.innerHTML = payments.map(p => `
+    <tr>
+      <td>${p.deliveries ? p.deliveries.origin_address + ' → ' + p.deliveries.destination_address : p.delivery_id}</td>
+      <td>${money(p.amount, p.currency)}</td>
+      <td><span class="badge badge-${p.status === 'sucesso' ? 'entregue' : (p.status === 'falhou' ? 'cancelada' : 'pendente')}">${p.status}</span></td>
+      <td>${p.proof_signed_url ? `<a href="${p.proof_signed_url}" target="_blank" rel="noopener">Ver comprovante</a>` : '—'}</td>
+      <td>${p.status !== 'sucesso' ? `<button class="btn btn-teal btn-sm confirmBtn" data-id="${p.id}">Confirmar pagamento</button>` : '—'}</td>
+    </tr>
+  `).join('');
+  document.querySelectorAll('.confirmBtn').forEach(btn => btn.addEventListener('click', async () => {
+    try { await api(`/admin/payments/${btn.dataset.id}/confirm`, { method: 'PATCH' }); await loadPayments(); await loadDeliveries(); }
+    catch (err) { alert(err.message); }
+  }));
+}
+
+function renderUsers() {
+  const body = document.getElementById('usersBody');
+  if (!users.length) { body.innerHTML = '<tr><td colspan="5">Nenhum usuário cadastrado.</td></tr>'; return; }
+  body.innerHTML = users.map(u => `
+    <tr>
+      <td>${u.name}</td><td>${u.email}</td><td>${u.phone || '—'}</td>
+      <td><span class="badge" style="background:#EEF1F3; color:var(--text-soft);">${u.role}</span></td>
+      <td>${fmtDate(u.created_at)}</td>
+    </tr>
+  `).join('');
+}
+
+async function loadDeliveries() { deliveries = await api('/admin/deliveries'); renderDeliveries(); }
+async function loadUsers() { users = await api('/admin/users'); renderUsers(); renderDeliveries(); }
+async function loadPayments() { payments = await api('/admin/payments'); renderPayments(); }
+
+subscribeToDeliveryChanges(() => loadDeliveries());
+
+(async () => {
+  try { await loadUsers(); await loadDeliveries(); await loadPayments(); }
+  catch (err) { alert(err.message); }
+})();
+</script>
+</body>
+</html>
